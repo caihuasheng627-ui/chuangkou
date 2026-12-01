@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
+import base64
 import json
 import os
 import sys
+import threading
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -27,7 +31,9 @@ def _configure_stdio() -> None:
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
 ENGINE = Engine()
-MAX_BODY_BYTES = 1_048_576
+_STOP_EVENT = threading.Event()
+MAX_BODY_BYTES = 1_572_864
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 FAVICON_SVG = (
     b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
     b'<rect width="32" height="32" rx="7" fill="#13171e"/>'
@@ -55,15 +61,74 @@ class Handler(BaseHTTPRequestHandler):
             return
         super().log_message(fmt, *args)
 
+    def _parse_host_port(self, raw_host: str) -> tuple[str, int | None]:
+        val = str(raw_host or "").strip()
+        if not val:
+            return "", None
+        parsed = urlparse(f"http://{val}")
+        return (parsed.hostname or "").lower(), parsed.port
+
+    def _is_same_origin(self) -> tuple[bool, str]:
+        host_hdr = self.headers.get("Host", "").strip()
+        host_name, host_port = self._parse_host_port(host_hdr)
+        if host_name and host_name not in LOOPBACK_HOSTS:
+            return False, f"禁止非回环 Host 访问：{host_name}"
+
+        origin = self.headers.get("Origin", "").strip()
+        if origin:
+            if origin.lower() == "null":
+                return False, "禁止 null Origin 跨站访问"
+            p = urlparse(origin)
+            o_host = (p.hostname or "").lower()
+            if p.scheme not in ("http", "https") or o_host not in LOOPBACK_HOSTS:
+                return False, f"禁止跨站 Origin：{origin}"
+            if host_port is not None and p.port is not None and p.port != host_port:
+                return False, f"Origin 端口不匹配：{origin}"
+            return True, ""
+
+        referer = self.headers.get("Referer", "").strip()
+        if referer:
+            p = urlparse(referer)
+            r_host = (p.hostname or "").lower()
+            if p.scheme not in ("http", "https") or r_host not in LOOPBACK_HOSTS:
+                return False, f"禁止跨站 Referer：{referer}"
+            if host_port is not None and p.port is not None and p.port != host_port:
+                return False, f"Referer 端口不匹配：{referer}"
+        return True, ""
+
+    def _guard_origin(self) -> bool:
+        ok, reason = self._is_same_origin()
+        if not ok:
+            self._json({"ok": False, "error": {"code": "forbidden_origin", "message": reason}}, 403)
+            return False
+        return True
+
+    def _serve_static_js(self, path: str) -> None:
+        rel = path.removeprefix("/static/").lstrip("/")
+        if not rel.endswith(".js") or ".." in rel:
+            self.send_error(404)
+            return
+        static_root = STATIC.resolve()
+        candidate = (static_root / rel).resolve()
+        if not candidate.is_relative_to(static_root) or not candidate.is_file():
+            self.send_error(404)
+            return
+        self._file(candidate, "text/javascript; charset=utf-8")
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+        if path.startswith(("/api/clinic/", "/api/assistant/", "/api/records", "/api/probe")):
+            if not self._guard_origin():
+                return
         if path in ("/", "/index.html"):
             self._file(STATIC / "index.html", "text/html; charset=utf-8")
         elif path == "/static/app.css":
             self._file(STATIC / "app.css", "text/css; charset=utf-8")
         elif path == "/static/app.js":
             self._file(STATIC / "app.js", "text/javascript; charset=utf-8")
+        elif path.startswith("/static/js/"):
+            self._serve_static_js(path)
         elif path == "/favicon.ico":
             self._bytes(FAVICON_SVG, "image/svg+xml", cache="public, max-age=3600")
         elif path == "/api/devices":
@@ -138,6 +203,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self) -> None:
+        if not self._guard_origin():
+            return
         path = urlparse(self.path).path
         try:
             body = self._body()
@@ -215,7 +282,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(ENGINE.align_rois_to_pose())
         elif path == "/api/raw_calib":
             try:
-                ENGINE.set_raw_calibration(float(body.get("scale", 0.01)), float(body.get("offset", 0.0)))
+                ENGINE.set_raw_calibration(float(body.get("scale", 0.01)), float(body.get("offset", 0.0)), persist=True)
             except (TypeError, ValueError):
                 self._json({"ok": False, "error": "标定参数无效"}, 400)
                 return
@@ -232,8 +299,17 @@ class Handler(BaseHTTPRequestHandler):
             self._json(res)
         elif path == "/api/clinic/draft/update":
             self._json(clinic_mod.draft_update(body))
+        elif path == "/api/clinic/draft/delete":
+            self._json(clinic_mod.draft_delete(str(body.get("draft_id") or "")))
+        elif path == "/api/clinic/draft/photo":
+            self._handle_draft_photo(body)
         elif path == "/api/clinic/draft/archive":
-            self._json(clinic_mod.draft_archive(str(body.get("draft_id") or "")))
+            self._json(
+                clinic_mod.draft_archive(
+                    str(body.get("draft_id") or ""),
+                    patient_ref=str(body.get("patient_ref") or "").strip() or None,
+                )
+            )
         elif path == "/api/clinic/analyze":
             m = body.get("measurement")
             if not isinstance(m, dict):
@@ -295,7 +371,62 @@ class Handler(BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
+            return
+
+    def _handle_draft_photo(self, body: dict) -> None:
+        draft_id = str(body.get("draft_id") or "").strip()
+        if not draft_id:
+            self._json({"ok": False, "error": {"code": "draft_not_found", "message": "缺少 draft_id"}}, 400)
+            return
+        raw_b64 = str(body.get("image_base64") or "").strip()
+        if raw_b64:
+            if "," in raw_b64 and raw_b64.startswith("data:"):
+                raw_b64 = raw_b64.split(",", 1)[1]
+            try:
+                raw_bytes = base64.b64decode(raw_b64, validate=True)
+            except Exception:
+                self._json({"ok": False, "error": {"code": "invalid_photo", "message": "图片 Base64 格式无效"}}, 400)
+                return
+            self._json(clinic_mod.draft_attach_photo(draft_id, raw_bytes, source="upload"))
+            return
+
+        cam_idx = body.get("camera_index")
+        if cam_idx is not None:
+            try:
+                idx = int(cam_idx)
+            except (TypeError, ValueError):
+                self._json({"ok": False, "error": {"code": "invalid_camera", "message": "摄像头编号无效"}}, 400)
+                return
+            st = ENGINE.state()
+            if st.get("running") and st.get("source") == f"cam:{idx}":
+                self._json(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "camera_in_use",
+                            "message": f"摄像头 cam:{idx} 正被热像流占用，请选择另一路可见光摄像头或直接上传照片。",
+                        },
+                    },
+                    409,
+                )
+                return
+            frame_bytes = eng_mod.grab_single_camera_jpeg(idx)
+            if not frame_bytes:
+                self._json(
+                    {
+                        "ok": False,
+                        "error": {"code": "camera_grab_failed", "message": f"未能从 cam:{idx} 抓拍到可见光画面"},
+                    },
+                    502,
+                )
+                return
+            self._json(clinic_mod.draft_attach_photo(draft_id, frame_bytes, source=f"camera:{idx}"))
+            return
+
+        self._json({"ok": False, "error": {"code": "missing_photo", "message": "请上传图片文件或指定可见光摄像头"}}, 400)
 
     def _probe(self) -> None:
         st = ENGINE.state()
@@ -349,7 +480,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
+            return
 
     def _stream(self) -> None:
         self.send_response(200)
@@ -359,8 +493,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         last = -1
         try:
-            while True:
-                jpeg, seq = ENGINE.wait_jpeg(last, 0.5)
+            while not _STOP_EVENT.is_set():
+                jpeg, seq = ENGINE.wait_jpeg(last, 0.25)
+                if _STOP_EVENT.is_set():
+                    return
                 if seq == last or not jpeg:
                     continue
                 last = seq
@@ -377,8 +513,14 @@ class Handler(BaseHTTPRequestHandler):
             return
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     _configure_stdio()
+    parser = argparse.ArgumentParser(description="创口红外温差初筛与临床档案工作站")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("CHUANGKOU_PORT", "8765")))
+    parser.add_argument("--open-browser", action="store_true", help="监听就绪后自动打开默认浏览器")
+    args = parser.parse_args(argv)
+
+    _STOP_EVENT.clear()
     devices = list_cameras()
     thermal = next(
         (item["id"] for item in devices if any(k in item["label"].upper() for k in ("UVC", "HIK", "THERMAL"))),
@@ -386,14 +528,21 @@ def main() -> None:
     )
     if thermal:
         ENGINE.start(thermal)
-    port = int(os.environ.get("CHUANGKOU_PORT", "8765"))
+    port = int(args.port)
     server = _Server(("127.0.0.1", port), Handler)
-    print(f"创口温差初筛  http://127.0.0.1:{port}", flush=True)
+    url = f"http://127.0.0.1:{port}"
+    print(f"创口温差初筛  {url}", flush=True)
+    if args.open_browser:
+        threading.Thread(target=lambda: webbrowser.open(url), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
+        _STOP_EVENT.set()
         ENGINE.stop()
         server.shutdown()
+    finally:
+        _STOP_EVENT.set()
+        server.server_close()
 
 
 if __name__ == "__main__":

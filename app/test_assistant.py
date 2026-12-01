@@ -51,11 +51,14 @@ SAMPLE_MEASUREMENT = {
 
 class AssistantLogicTests(unittest.TestCase):
     def test_sanitize_strips_identity_and_image(self) -> None:
-        clean = asst.sanitize_measurement(SAMPLE_MEASUREMENT)
+        m = dict(SAMPLE_MEASUREMENT)
+        m["visible_image"] = {"mime": "image/jpeg", "base64": "BBBB"}
+        clean = asst.sanitize_measurement(m)
         self.assertIsNotNone(clean)
         assert clean is not None
         self.assertNotIn("patient_ref", clean)
         self.assertNotIn("frame_image", clean)
+        self.assertNotIn("visible_image", clean)
         self.assertEqual(clean["metrics"]["delta_t_c"], 2.28)
 
     def test_split_detail_block_and_offline_extract(self) -> None:

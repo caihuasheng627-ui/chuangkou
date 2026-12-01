@@ -20,7 +20,7 @@ import cv2
 import numpy as np
 
 from app.foreground import available_models, foreground_report, set_model, solid_mask
-from app.probe_camera import decode_console_bytes
+from app.probe_camera import decode_console_bytes, probe_ffmpeg_dshow_options
 from app.protocol import (
     DEFAULT_REF,
     DEFAULT_WOUND,
@@ -45,6 +45,7 @@ from app.protocol import (
 ROOT = Path(__file__).resolve().parents[1]
 RECORD_PATH = ROOT / "data" / "records.csv"
 CAPTURE_DIR = ROOT / "data" / "captures"
+LIVE_CONFIG_PATH = ROOT / "data" / "live_config.json"
 
 RECORD_HEADERS = [
     "time",
@@ -173,6 +174,33 @@ def _encode_jpeg(image: np.ndarray) -> bytes:
     return buf.tobytes()
 
 
+def grab_single_camera_jpeg(index: int) -> Optional[bytes]:
+    """单次抓拍指定编号 USB 摄像头的一帧可见光照片（用于草稿创面存档，不占用持久流）。"""
+    backends = (
+        (cv2.CAP_DSHOW, cv2.CAP_MSMF)
+        if platform.system() == "Windows"
+        else (cv2.CAP_V4L2, cv2.CAP_ANY)
+    )
+    for backend in backends:
+        cap = cv2.VideoCapture(int(index), backend)
+        if not cap.isOpened():
+            continue
+        try:
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            frame = None
+            for _ in range(6):
+                ok, img = cap.read()
+                if ok and img is not None and img.size > 0:
+                    frame = img
+            if frame is not None:
+                if frame.ndim == 2:
+                    frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+                return _encode_jpeg(frame)
+        finally:
+            cap.release()
+    return None
+
+
 def _colorize(temps: np.ndarray, vmin: float = 28.0, vmax: float = 40.0) -> np.ndarray:
     scaled = np.clip((temps - vmin) / (vmax - vmin), 0.0, 1.0)
     gray = (np.nan_to_num(scaled, nan=0.0) * 255).astype(np.uint8)
@@ -220,6 +248,8 @@ class Engine:
         self.emissivity = 0.98
         self.raw_scale = 0.01
         self.raw_offset = 0.0
+        self.raw_decode_mode = ""
+        self._load_live_calibration()
         self.source = ""
         self.source_label = ""
         self.capture_backend = ""
@@ -384,18 +414,53 @@ class Engine:
                 self.seq += 1
                 self._cond.notify_all()
 
+    def _load_live_calibration(self) -> None:
+        if not LIVE_CONFIG_PATH.exists():
+            return
+        try:
+            cfg = json.loads(LIVE_CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                if cfg.get("raw_scale") is not None:
+                    self.raw_scale = float(cfg["raw_scale"])
+                if cfg.get("raw_offset") is not None:
+                    self.raw_offset = float(cfg["raw_offset"])
+        except Exception:
+            pass
+
+    def _save_live_calibration(self, scale: float, offset: float) -> None:
+        try:
+            LIVE_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            cfg: dict = {}
+            if LIVE_CONFIG_PATH.exists():
+                loaded = json.loads(LIVE_CONFIG_PATH.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg = loaded
+            cfg["raw_scale"] = float(scale)
+            cfg["raw_offset"] = float(offset)
+            LIVE_CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
     def set_distance(self, mm: float) -> None:
         with self._lock:
             self.distance_mm = int(min(400, max(250, round(mm))))
 
     def set_emissivity(self, eps: float) -> None:
+        val = round(min(1.0, max(0.5, float(eps))), 2)
         with self._lock:
-            self.emissivity = round(min(1.0, max(0.5, float(eps))), 2)
+            self.emissivity = val
+            if abs(val - 0.98) > 1e-6:
+                self.note = f"已记录发射率 ε={val:.2f}（仅作记录与参考；人体皮肤推荐 0.98，请确认机芯端同步一致）。"
 
-    def set_raw_calibration(self, scale: float, offset: float) -> None:
+    def set_raw_calibration(self, scale: float, offset: float, persist: bool = False) -> None:
+        s = float(scale)
+        o = float(offset)
         with self._lock:
-            self.raw_scale = float(scale)
-            self.raw_offset = float(offset)
+            self.raw_scale = s
+            self.raw_offset = o
+            self.note = f"已更新 16-bit 标定系数：T = raw × {s:g} + ({o:g}) °C。"
+        if persist:
+            self._save_live_calibration(s, o)
 
     def start_measure(self) -> dict:
         with self._cond:
@@ -456,6 +521,7 @@ class Engine:
                 "emissivity": self.emissivity,
                 "raw_scale": self.raw_scale,
                 "raw_offset": self.raw_offset,
+                "raw_decode_mode": self.raw_decode_mode,
                 "fps": self.fps,
                 "frame_count": self.frame_count,
                 "skin_spread": self.skin_spread,
@@ -496,6 +562,7 @@ class Engine:
             "emissivity": emissivity,
             "raw_scale": snap["raw_scale"],
             "raw_offset": snap["raw_offset"],
+            "raw_decode_mode": snap["raw_decode_mode"],
             "pixel_mm": round(pixel_mm(distance), 2),
             "fps": round(snap["fps"], 1),
             "frame_count": snap["frame_count"],
@@ -987,6 +1054,7 @@ class Engine:
             self.running = True
             self.source = source
             self.capture_backend = ""
+            self.raw_decode_mode = ""
             self._tracked = False
             self.selected_region = 0
             self.detection = None
@@ -1461,13 +1529,16 @@ class Engine:
         # 1) FFmpeg DirectShow 原生 MJPEG 直通（同时兼容海康 0x70827773 全屏测温嵌入流）
         if stop.is_set() or self._run_ffmpeg(dshow_target, stop, mode="mjpeg", errors=errors):
             return
-        # 2) FFmpeg DirectShow 自动协商像素格式（YUYV/NV12/RGB24 等）并实时转 MJPEG
+        # 2) 若设备暴露 160x120 / 120x160 yuyv422 原始测温流，优先尝试 16-bit 原始温度矩阵解码
+        if stop.is_set() or self._run_ffmpeg_yuyv_raw(dshow_target, stop, errors=errors):
+            return
+        # 3) FFmpeg DirectShow 自动协商像素格式（YUYV/NV12/RGB24 等）并实时转 MJPEG
         if stop.is_set() or self._run_ffmpeg(dshow_target, stop, mode="auto", errors=errors):
             return
-        # 3) OpenCV 多后端（DSHOW/MSMF × MJPG/默认，支持 16bit 候选帧检测）
+        # 4) OpenCV 多后端（含 DSHOW Y16 16-bit 直通 + DSHOW/MSMF MJPG/默认）
         if stop.is_set() or self._run_opencv(index, name, stop, errors):
             return
-        # 4) 可选 WinRT MediaCapture（若已安装 winrt-*）
+        # 5) 可选 WinRT MediaCapture（若已安装 winrt-*）
         if stop.is_set() or self._run_winrt(name, stop, errors):
             return
 
@@ -1606,6 +1677,8 @@ class Engine:
                     else:
                         latest_jpeg = payload
                 if latest_temps is not None:
+                    with self._lock:
+                        self.raw_decode_mode = "stream_temp_0x70827773"
                     self._publish(None, latest_temps, note_temp)
                 elif latest_jpeg is not None:
                     image = cv2.imdecode(np.frombuffer(latest_jpeg, np.uint8), cv2.IMREAD_COLOR)
@@ -1625,8 +1698,121 @@ class Engine:
                 if got_any:
                     self.running = False
 
+    def _detect_yuyv_temp_size(self, dshow_target: str) -> Optional[tuple[int, int]]:
+        """检查 DirectShow 选项中是否包含 160x120 / 120x160 规格的 yuyv422 候选测温流。"""
+        options = probe_ffmpeg_dshow_options(dshow_target)
+        for line in options:
+            low = line.lower()
+            if "yuyv422" not in low:
+                continue
+            for w, h in ((160, 120), (120, 160)):
+                if f"{w}x{h}" in low:
+                    return w, h
+        return None
+
+    def _decode_yuyv_frame_bytes(self, frame_bytes: bytes, width: int, height: int) -> Optional[np.ndarray]:
+        expected = width * height * 2
+        if len(frame_bytes) < expected:
+            return None
+        raw = np.frombuffer(frame_bytes[:expected], dtype="<u2").reshape(height, width)
+        # 优先尝试用户标定的 scale/offset，再退回常见 Kelvin 尺度
+        temps = self._decode_raw_u16_frame(raw)
+        if temps is not None:
+            return temps
+        fallback = decode_yuyv_temps(frame_bytes[:expected], width=width, height=height)
+        if fallback is not None:
+            with self._lock:
+                self.raw_decode_mode = "yuyv422_kelvin"
+            return fallback
+        return None
+
+    def _run_ffmpeg_yuyv_raw(
+        self,
+        dshow_target: str,
+        stop: threading.Event,
+        errors: Optional[list[str]] = None,
+    ) -> bool:
+        dims = self._detect_yuyv_temp_size(dshow_target)
+        if dims is None:
+            return False
+        width, height = dims
+        frame_bytes = width * height * 2
+        backend_tag = f"FFmpeg DSHOW (YUYV 16bit {width}x{height})"
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "nobuffer",
+            "-f",
+            "dshow",
+            "-pixel_format",
+            "yuyv422",
+            "-video_size",
+            f"{width}x{height}",
+            "-rtbufsize",
+            "8M",
+            "-i",
+            f"video={dshow_target}",
+            "-an",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuyv422",
+            "pipe:1",
+        ]
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError:
+            return False
+        assert proc.stdout is not None
+        got_temp = False
+        buf = bytearray()
+        deadline = time.monotonic() + 3.5
+        invalid_frames = 0
+        note_temp = f"检测到 YUYV 16-bit 原始测温流（{width}×{height}），正在用温度矩阵做差。"
+        try:
+            fd = proc.stdout.fileno()
+            while not stop.is_set():
+                if not got_temp and time.monotonic() > deadline:
+                    break
+                block = os.read(fd, max(16384, frame_bytes))
+                if not block:
+                    break
+                buf.extend(block)
+                while len(buf) >= frame_bytes:
+                    chunk = bytes(buf[:frame_bytes])
+                    del buf[:frame_bytes]
+                    temps = self._decode_yuyv_frame_bytes(chunk, width, height)
+                    if temps is not None:
+                        if not got_temp:
+                            got_temp = True
+                            with self._lock:
+                                self.capture_backend = backend_tag
+                        invalid_frames = 0
+                        self._publish(None, temps, note_temp)
+                    else:
+                        invalid_frames += 1
+                        if not got_temp and invalid_frames >= 3:
+                            if errors is not None:
+                                errors.append(f"{backend_tag}: 非有效 16bit 温度编码")
+                            return False
+            return got_temp
+        except OSError:
+            return got_temp
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            with self._cond:
+                if got_temp:
+                    self.running = False
+
     def _decode_raw_u16_frame(self, frame: np.ndarray) -> Optional[np.ndarray]:
-        """若 OpenCV 直接吐出 uint16 温度帧，按标定系数或常见开尔文尺度转换。"""
+        """若 OpenCV / YUYV 直接吐出 uint16 温度帧，按标定系数或常见开尔文尺度转换并记录解码公式。"""
         if frame.dtype != np.uint16 or float(np.max(frame)) <= 255.0:
             return None
         raw = frame if frame.ndim == 2 else frame[:, :, 0]
@@ -1636,10 +1822,14 @@ class Engine:
         cand = raw.astype(np.float32) * scale + offset
         med = float(np.nanmedian(cand))
         if 10.0 <= med <= 60.0:
+            with self._lock:
+                self.raw_decode_mode = f"scale({scale:g})*raw+({offset:g})"
             return cand
         for div in (64.0, 100.0, 10.0):
             k = raw.astype(np.float32) / div - 273.15
             if 10.0 <= float(np.nanmedian(k)) <= 60.0:
+                with self._lock:
+                    self.raw_decode_mode = f"raw/{int(div)}-273.15"
                 return k
         return None
 
@@ -1650,16 +1840,19 @@ class Engine:
         stop: threading.Event,
         errors: Optional[list[str]] = None,
     ) -> bool:
-        attempts = (
-            [
+        if platform.system() == "Windows":
+            is_thermal_hint = any(k in name.upper() for k in ("UVC", "HIK", "THERMAL"))
+            attempts = [
                 ("OpenCV DSHOW (MJPG)", cv2.CAP_DSHOW, "MJPG"),
                 ("OpenCV DSHOW", cv2.CAP_DSHOW, None),
                 ("OpenCV MSMF (MJPG)", cv2.CAP_MSMF, "MJPG"),
                 ("OpenCV MSMF", cv2.CAP_MSMF, None),
             ]
-            if platform.system() == "Windows"
-            else [("OpenCV V4L2", cv2.CAP_V4L2, None)]
-        )
+            if is_thermal_hint:
+                attempts.insert(0, ("OpenCV DSHOW (Y16)", cv2.CAP_DSHOW, "Y16 "))
+        else:
+            attempts = [("OpenCV V4L2", cv2.CAP_V4L2, None)]
+
         for label, backend, fourcc in attempts:
             if stop.is_set():
                 return True
@@ -1669,8 +1862,14 @@ class Engine:
                     errors.append(f"{label}: 未打开")
                 continue
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            is_y16 = bool(fourcc and fourcc.strip().upper() == "Y16")
             if fourcc:
                 cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
+            if is_y16:
+                try:
+                    cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
+                except Exception:
+                    pass
 
             first = None
             for _ in range(10):
@@ -1688,6 +1887,12 @@ class Engine:
                 cap.release()
                 if errors is not None:
                     errors.append(f"{label}: 打开成功但无帧")
+                continue
+
+            if is_y16 and self._decode_raw_u16_frame(first) is None:
+                cap.release()
+                if errors is not None:
+                    errors.append(f"{label}: 未返回有效 16bit 温度矩阵，回退彩色流")
                 continue
 
             with self._lock:

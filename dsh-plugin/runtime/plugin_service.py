@@ -103,8 +103,10 @@ def finite_number(value):
 @contextlib.contextmanager
 def connect():
     DATA.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(DB_PATH)
+    db = sqlite3.connect(DB_PATH, timeout=10.0)
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA busy_timeout=5000")
     db.execute("PRAGMA foreign_keys=ON")
     try:
         db.executescript("""
@@ -569,44 +571,96 @@ def next_patient_number(db):
     return f"PT-{n:04d}", f"患者{n:02d}"
 
 
-def draft_archive(payload):
-    """草稿存入患者档案：自动编号 → 建档 → 追加测量 → 生成可追溯报告 → 锁定草稿。"""
+def draft_delete(payload):
+    """删除未归档草稿；已归档草稿已锁定，不能删除。"""
     draft_id = str(payload.get("draft_id") or "").strip()
+    if not draft_id:
+        return fail("draft_not_found", "缺少 draft_id")
     with connect() as db:
-        row = db.execute("SELECT * FROM drafts WHERE draft_id=?", (draft_id,)).fetchone()
+        row = db.execute("SELECT draft_id, title, status, measurement_id FROM drafts WHERE draft_id=?", (draft_id,)).fetchone()
         if not row:
             return fail("draft_not_found", "草稿不存在", draft_id)
         if row["status"] != "draft":
-            return fail("draft_locked", "该草稿已归档，不能重复写入")
-        analysis = json.loads(row["analysis_json"])
-        if not analysis.get("ok") or analysis.get("quality_gate") != "passed":
-            return fail("analysis_not_validated", "质量门禁未通过的草稿不能存入患者档案；请重新采集并另存草稿",
-                        analysis.get("error", {}).get("message", ""))
-        m = dict(json.loads(row["measurement_json"]))
-        mid = m["measurement_id"]
-        if db.execute("SELECT 1 FROM measurements WHERE measurement_id=?", (mid,)).fetchone():
-            return fail("measurement_exists", "该测量已写入其他档案；记录只追加，不覆盖", mid)
-        ref, display = next_patient_number(db)
-    m["patient_ref"] = ref
-    patient = archive_create_patient({"patient_ref": ref, "display_name": display})
-    if not patient.get("ok"):
-        return patient
-    added = archive_add_measurement({"patient_ref": ref, "measurement": m, "analysis": analysis})
-    if not added.get("ok"):
-        audit_only = connect()
-        with audit_only as db:
-            audit(db, "draft.archive", draft_id, result="failed", detail={"stage": "add_measurement", "error": added.get("error")})
-        return added
-    report = report_create_draft({"patient_ref": ref, "measurement": m, "analysis": analysis})
-    with connect() as db:
-        db.execute("UPDATE drafts SET status='archived',patient_ref=?,updated_at=? WHERE draft_id=?",
-                   (ref, now_iso(), draft_id))
-        audit(db, "draft.archive", draft_id,
-              detail={"patient_ref": ref, "display_name": display, "measurement_id": mid,
-                      "report_id": report.get("report_id"), "report_ok": bool(report.get("ok"))})
+            return fail("draft_locked", "已归档草稿不能删除")
+        db.execute("DELETE FROM drafts WHERE draft_id=?", (draft_id,))
+        audit(db, "draft.delete", draft_id, detail={"title": row["title"], "measurement_id": row["measurement_id"]})
+    return ok("draft.delete", draft_id=draft_id)
+
+
+def draft_archive(payload):
+    """草稿存入患者档案：单事务原子执行（支持新建或追加到已有患者）→ 写报告 → 锁定草稿。"""
+    draft_id = str(payload.get("draft_id") or "").strip()
+    target_ref = str(payload.get("patient_ref") or "").strip()
+    written_path = None
+    try:
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM drafts WHERE draft_id=?", (draft_id,)).fetchone()
+            if not row:
+                return fail("draft_not_found", "草稿不存在", draft_id)
+            if row["status"] != "draft":
+                return fail("draft_locked", "该草稿已归档，不能重复写入")
+            analysis = json.loads(row["analysis_json"])
+            if not analysis.get("ok") or analysis.get("quality_gate") != "passed":
+                return fail("analysis_not_validated", "质量门禁未通过的草稿不能存入患者档案；请重新采集并另存草稿",
+                            analysis.get("error", {}).get("message", ""))
+            m = dict(json.loads(row["measurement_json"]))
+            mid = m["measurement_id"]
+            if db.execute("SELECT 1 FROM measurements WHERE measurement_id=?", (mid,)).fetchone():
+                return fail("measurement_exists", "该测量已写入其他档案；记录只追加，不覆盖", mid)
+            if target_ref:
+                p_row = db.execute("SELECT patient_ref, display_name FROM patients WHERE patient_ref=?", (target_ref,)).fetchone()
+                if not p_row:
+                    return fail("patient_not_found", f"指定的患者档案不存在：{target_ref}", target_ref)
+                ref, display = p_row["patient_ref"], p_row["display_name"] or p_row["patient_ref"]
+            else:
+                ref, display = next_patient_number(db)
+                db.execute("INSERT INTO patients(patient_ref,display_name,created_at) VALUES(?,?,?)",
+                           (ref, display, now_iso()))
+                audit(db, "archive.create_patient", ref, detail={"already_existed": False, "source": "draft.archive"})
+            m["patient_ref"] = ref
+            encounter_id = m.get("encounter_id") or f"ENC-{mid}"
+            db.execute("INSERT OR IGNORE INTO encounters VALUES(?,?,?,?,?)",
+                       (encounter_id, ref, m.get("captured_at"),
+                        json.dumps(m.get("device") or {}, ensure_ascii=False),
+                        json.dumps(m.get("quality") or {}, ensure_ascii=False)))
+            db.execute("INSERT INTO measurements VALUES(?,?,?,?,?,?,?,?)",
+                       (mid, encounter_id, ref, m.get("captured_at"),
+                        json.dumps(m.get("metrics") or {}, ensure_ascii=False),
+                        json.dumps(analysis.get("rule_result") or {}, ensure_ascii=False),
+                        json.dumps(analysis, ensure_ascii=False), now_iso()))
+            audit(db, "archive.add_measurement", mid, detail={"patient_ref": ref})
+
+            REPORTS.mkdir(parents=True, exist_ok=True)
+            report_id = "RPT-" + dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            written_path = REPORTS / f"{report_id}.html"
+            tmp_path = written_path.with_name(f".{written_path.name}.{os.getpid()}.tmp")
+            content = report_html(ref, m, analysis, report_id)
+            raw_bytes = content.encode("utf-8")
+            tmp_path.write_bytes(raw_bytes)
+            os.replace(tmp_path, written_path)
+            digest = hashlib.sha256(raw_bytes).hexdigest()
+            versions = {"rules": analysis["rule_result"]["threshold_version"],
+                        "knowledge": "project-evidence-2026-11-22", "model": "local-template-v1"}
+            db.execute("INSERT INTO reports VALUES(?,?,?,?,?,?,?,?,?)",
+                       (report_id, ref, mid, "draft", str(written_path), digest,
+                        json.dumps(versions, ensure_ascii=False), now_iso(), None))
+            audit(db, "report.create_draft", report_id, detail={"patient_ref": ref, "sha256": digest})
+            db.execute("UPDATE drafts SET status='archived',patient_ref=?,updated_at=? WHERE draft_id=?",
+                       (ref, now_iso(), draft_id))
+            audit(db, "draft.archive", draft_id,
+                  detail={"patient_ref": ref, "display_name": display, "measurement_id": mid,
+                          "report_id": report_id, "report_ok": True})
+    except Exception:
+        if written_path is not None and written_path.exists():
+            try:
+                written_path.unlink()
+            except OSError:
+                pass
+        raise
     return ok("draft.archive", draft=draft_get({"draft_id": draft_id})["draft"],
               patient_ref=ref, display_name=display, measurement_id=mid,
-              report_id=report.get("report_id"), report_status=report.get("status"))
+              report_id=report_id, report_status="draft")
 
 
 def device_probe(payload):
@@ -638,6 +692,7 @@ def route(action, payload):
     if action == "draft.list": return draft_list(payload)
     if action == "draft.get": return draft_get(payload)
     if action == "draft.update": return draft_update(payload)
+    if action == "draft.delete": return draft_delete(payload)
     if action == "draft.archive": return draft_archive(payload)
     if action == "device.probe": return device_probe(payload)
     return fail("unknown_action", f"不支持的操作：{action}")

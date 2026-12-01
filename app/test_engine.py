@@ -219,8 +219,10 @@ class ServerApiTests(unittest.TestCase):
                 self.assertEqual(st, 200)
                 self.assertIn("创口温差初筛", html.decode("utf-8"))
 
-                _, js = req("/static/app.js")
-                self.assertIn("/api/measure", js.decode("utf-8"))
+                _, shim_js = req("/static/app.js")
+                self.assertIn("./js/main.js", shim_js.decode("utf-8"))
+                _, main_js = req("/static/js/main.js")
+                self.assertIn("/api/measure", main_js.decode("utf-8"))
 
                 _, start_res = req("/api/start", {"source": "synthetic"})
                 self.assertTrue(start_res["ok"])
@@ -307,15 +309,19 @@ class ServerApiTests(unittest.TestCase):
                 self.assertEqual(st_ico, 200)
                 self.assertIn(b"<svg", ico_raw)
 
-                # 校验 app.js 中所有 #id 选择器在 index.html 中都真实存在，确保无失效按钮绑定
+                # 校验所有模块化 JS 中的 #id 选择器在 index.html 中都真实存在，确保无失效按钮绑定
                 import re
 
                 html_text = html.decode("utf-8")
-                js_text = js.decode("utf-8")
+                js_texts = [main_js.decode("utf-8")]
+                for mod_name in ("api.js", "canvas.js", "trend.js", "clinic.js", "assistant.js"):
+                    st_m, mod_bytes = req(f"/static/js/{mod_name}")
+                    self.assertEqual(st_m, 200)
+                    js_texts.append(mod_bytes.decode("utf-8"))
                 html_ids = set(re.findall(r'id="([^"]+)"', html_text))
-                js_ids = set(re.findall(r'querySelector\("#([^"\s]+)"\)', js_text))
+                js_ids = set(re.findall(r'querySelector\("#([^"\s]+)"\)', "\n".join(js_texts)))
                 missing = js_ids - html_ids
-                self.assertEqual(missing, set(), f"Missing HTML IDs referenced by app.js: {missing}")
+                self.assertEqual(missing, set(), f"Missing HTML IDs referenced by static/js/*.js: {missing}")
 
                 _, stop_res = req("/api/stop", {})
                 self.assertTrue(stop_res["ok"])

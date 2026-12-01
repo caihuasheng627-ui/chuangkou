@@ -14,6 +14,10 @@ import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent / "weights"
+FALLBACK_WEIGHT_ROOTS = (
+    ROOT,
+    Path(__file__).resolve().parents[1] / "dsh-plugin" / "runtime" / "vendor" / "app" / "weights",
+)
 MODELS = {
     "thermal": {"file": None, "label": "热像伪彩分割"},
     "u2netp": {"file": "u2netp.onnx", "label": "U2-Net 小"},
@@ -25,15 +29,27 @@ _FAILED: set[str] = set()
 _ACTIVE = "thermal"
 
 
+def _resolve_weight_path(filename: str | None) -> Path | None:
+    if not filename:
+        return None
+    for base in FALLBACK_WEIGHT_ROOTS:
+        cand = base / filename
+        if cand.exists():
+            return cand
+    return None
+
+
 def available_models() -> list[dict]:
     items = []
     for key, spec in MODELS.items():
         if spec["file"] is None:
             ready = True
+            weight_path = ""
         else:
-            path = ROOT / spec["file"]
-            ready = path.exists() and key not in _FAILED
-        items.append({"id": key, "label": spec["label"], "ready": ready})
+            found = _resolve_weight_path(spec["file"])
+            ready = found is not None and key not in _FAILED
+            weight_path = str(found) if found is not None else ""
+        items.append({"id": key, "label": spec["label"], "ready": ready, "weight_path": weight_path})
     return items
 
 
@@ -41,7 +57,7 @@ def set_model(model_id: str) -> str:
     global _ACTIVE
     if model_id in MODELS:
         spec = MODELS[model_id]
-        if spec["file"] is None or (ROOT / spec["file"]).exists():
+        if spec["file"] is None or _resolve_weight_path(spec["file"]) is not None:
             _ACTIVE = model_id
     return _ACTIVE
 
@@ -56,8 +72,8 @@ def _session(model_id: str):
     filename = MODELS[model_id]["file"]
     if filename is None:
         return None
-    path = ROOT / filename
-    if not path.exists():
+    path = _resolve_weight_path(filename)
+    if path is None:
         return None
     if model_id not in _SESSIONS:
         try:

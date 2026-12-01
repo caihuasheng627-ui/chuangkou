@@ -214,7 +214,7 @@
               </div>
 
               <div class="viewport" id="viewport">
-                <img id="frame" alt="实时热像画面" src="/stream.mjpg">
+                <img id="frame" alt="实时热像画面" data-stream="/stream.mjpg">
                 <canvas id="overlay"></canvas>
                 <div id="probe" class="float-chip chip-probe" hidden>—</div>
                 <div id="pose-chip" class="float-chip chip-pose" hidden>—</div>
@@ -281,18 +281,20 @@
                 <span class="chip-tag">非确诊</span>
               </div>
 
-              <div class="gauge" aria-label="三级温差阈值标尺">
+              <div class="gauge" aria-label="双极性温差阈值标尺">
                 <div class="gauge-track">
-                  <div class="gauge-zone zone-0"></div>
-                  <div class="gauge-zone zone-1"></div>
-                  <div class="gauge-zone zone-2"></div>
+                  <div class="gauge-zone zone-cold" title="低温区：ΔT < -0.6°C（警惕灌注不足）"></div>
+                  <div class="gauge-zone zone-0" title="正常区：-0.6°C ~ +1.0°C"></div>
+                  <div class="gauge-zone zone-1" title="关注区：+1.0°C ~ +2.2°C"></div>
+                  <div class="gauge-zone zone-2" title="告警区：≥ +2.2°C"></div>
                   <div id="gauge-pin" class="gauge-pin" hidden></div>
                 </div>
                 <div class="gauge-labels">
-                  <span>0°C</span>
-                  <span>1.0°C 关注</span>
-                  <span>2.2°C 告警</span>
-                  <span>4.0+</span>
+                  <span>-2°C</span>
+                  <span>-0.6°C 低温</span>
+                  <span>+1.0°C 关注</span>
+                  <span>+2.2°C 告警</span>
+                  <span>+4+</span>
                 </div>
               </div>
 
@@ -347,7 +349,27 @@
                 <h2>运行与传感参数</h2>
                 <div class="head-actions">
                   <span id="matrix-tag" class="muted-tag">—</span>
+                  <button id="calib-toggle-btn" type="button" class="mini-btn" title="配置 16-bit 原始温度换算系数（raw × scale + offset）">16bit 标定</button>
                   <button id="probe-btn" type="button" class="mini-btn" title="探测接入摄像头支持的视频编码与 16bit 温度流">探测编码</button>
+                </div>
+              </div>
+              <div id="raw-calib-panel" class="calib-panel" hidden>
+                <div class="calib-presets">
+                  <span class="muted-tag">常用预设</span>
+                  <button type="button" class="mini-btn calib-preset-btn" data-scale="0.01" data-offset="0">0.01°C</button>
+                  <button type="button" class="mini-btn calib-preset-btn" data-scale="0.015625" data-offset="-273.15">K / 64</button>
+                  <button type="button" class="mini-btn calib-preset-btn" data-scale="0.01" data-offset="-273.15">K / 100</button>
+                </div>
+                <div class="calib-inputs">
+                  <label class="lab-field">
+                    <span>Scale</span>
+                    <input id="raw-scale" type="number" step="0.0001" value="0.01">
+                  </label>
+                  <label class="lab-field">
+                    <span>Offset (°C)</span>
+                    <input id="raw-offset" type="number" step="0.01" value="0">
+                  </label>
+                  <button id="raw-calib-apply" type="button" class="mini-btn btn-teal">应用并保存</button>
                 </div>
               </div>
               <dl id="lines"></dl>
@@ -380,6 +402,7 @@
           <div class="card detail-header-card">
             <input id="draft-edit-title" type="text" maxlength="60" class="detail-title-input" aria-label="草稿名称">
             <span id="draft-gate-pill" class="gate-pill">—</span>
+            <button id="draft-delete-btn" type="button" class="btn-danger-soft" title="删除未归档草稿">删除草稿</button>
             <button id="draft-back-btn" type="button">返回列表</button>
           </div>
 
@@ -415,6 +438,33 @@
               <span id="draft-rule-badge" class="chip-tag">非确诊</span>
             </div>
             <p id="draft-gate-note" class="rule-desc"></p>
+          </div>
+
+          <div id="draft-media-card" class="card">
+            <div class="card-head">
+              <div>
+                <h2>影像快照与可见光存档</h2>
+                <span class="card-sub">热像快照随采集自动记录；可见光照片仅存本地与 HTML 报告，不参与 ΔT 计算且不外发模型</span>
+              </div>
+              <div class="head-actions" id="draft-photo-actions">
+                <select id="draft-photo-cam-select" class="mini-select" aria-label="选择可见光摄像头"></select>
+                <button id="draft-photo-grab-btn" type="button" class="mini-btn" title="从选定可见光摄像头抓拍一帧创面存档">相机抓拍</button>
+                <button id="draft-photo-upload-btn" type="button" class="mini-btn btn-teal-soft">上传可见光照片</button>
+                <input id="draft-photo-file" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+              </div>
+            </div>
+            <div class="draft-media-grid">
+              <div class="draft-media-slot">
+                <span class="muted-tag">红外热像快照</span>
+                <img id="draft-thermal-img" class="draft-media-img" alt="红外热像快照" hidden>
+                <p id="draft-thermal-empty" class="empty-note">当前草稿未附带热像快照（如导入 JSON 未含图像）</p>
+              </div>
+              <div class="draft-media-slot">
+                <span class="muted-tag">可见光创面照片</span>
+                <img id="draft-visible-img" class="draft-media-img" alt="可见光创面照片" hidden>
+                <p id="draft-visible-empty" class="empty-note">尚未附加可见光创面照片，可上传照片或从第二路 USB 相机抓拍</p>
+              </div>
+            </div>
           </div>
 
           <div class="detail-two-col">
@@ -463,8 +513,14 @@
           </div>
 
           <div class="card archive-footer-bar">
-            <p id="draft-archive-hint">存入患者档案时自动编号（患者01、患者02…），写入只追加测量记录并生成带 SHA-256 哈希的 HTML 报告；仅质量门禁通过的草稿可归档。</p>
+            <p id="draft-archive-hint">存入患者档案时支持新建（患者01、患者02…）或追加至已有患者用于纵向随访，生成带 SHA-256 哈希的可打印 HTML 报告；仅质量门禁通过的草稿可归档。</p>
             <div class="page-head-actions">
+              <label id="draft-target-wrap" class="select-pill compact">
+                <span>归档至</span>
+                <select id="draft-target-patient" aria-label="选择目标患者档案">
+                  <option value="">自动新建下一位患者</option>
+                </select>
+              </label>
               <button id="draft-archive" type="button" class="btn-teal">保存为患者档案</button>
             </div>
           </div>
@@ -491,6 +547,16 @@
           </div>
 
           <div class="archive-detail-col">
+            <div class="card">
+              <div class="card-head">
+                <h2 id="patient-trend-title">患者随访 ΔT 趋势</h2>
+                <span id="patient-trend-summary" class="muted-tag">选择患者查看纵向趋势</span>
+              </div>
+              <div class="trend-chart-wrap patient-trend-wrap">
+                <svg id="patient-trend-chart" viewBox="0 0 660 175" preserveAspectRatio="none" aria-label="患者纵向 ΔT 趋势折线图"></svg>
+              </div>
+            </div>
+
             <div class="card">
               <div class="card-head">
                 <h2 id="patient-history-title">检测记录</h2>
@@ -695,6 +761,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script type="module" src="/static/js/main.js"></script>
 </body>
 </html>

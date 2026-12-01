@@ -132,8 +132,10 @@ def clean_chat(items) -> Optional[list[dict]]:
 def connect():
     db_file = get_db_path()
     db_file.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(db_file)
+    db = sqlite3.connect(db_file, timeout=10.0)
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA busy_timeout=5000")
     db.execute("PRAGMA foreign_keys=ON")
     try:
         db.executescript(
@@ -569,7 +571,15 @@ def archive_history(patient_ref: str, limit: int = 20) -> dict:
     return _ok("archive.history", patient_ref=ref, count=len(items), measurements=items)
 
 
-def _render_report_html(patient_ref: str, display_name: str, m: dict, analysis: dict, details: dict, report_id: str) -> str:
+def _render_report_html(
+    patient_ref: str,
+    display_name: str,
+    m: dict,
+    analysis: dict,
+    details: dict,
+    report_id: str,
+    supplements: Optional[list[dict]] = None,
+) -> str:
     rule = analysis["rule_result"]
     metrics = m.get("metrics") or {}
     esc = html.escape
@@ -584,12 +594,41 @@ def _render_report_html(patient_ref: str, display_name: str, m: dict, analysis: 
         if k in DETAIL_FIELDS and v
     )
     detail_section = f"<h2>临床补充信息</h2><table>{detail_rows}</table>" if detail_rows else ""
-    img_block = ""
+
+    img_cards = []
     frame_img = m.get("frame_image") or {}
     if frame_img.get("base64"):
         mime = esc(str(frame_img.get("mime") or "image/jpeg"))
         b64 = esc(str(frame_img["base64"]))
-        img_block = f"<h2>采集热像快照</h2><p><img src='data:{mime};base64,{b64}' style='max-width:460px;border-radius:10px;border:1px solid #dce5e8' alt='热像快照'/></p>"
+        img_cards.append(
+            f"<figure class='img-card'><img src='data:{mime};base64,{b64}' alt='热像快照'/>"
+            "<figcaption>红外热像快照</figcaption></figure>"
+        )
+    vis_img = m.get("visible_image") or {}
+    if vis_img.get("base64"):
+        mime = esc(str(vis_img.get("mime") or "image/jpeg"))
+        b64 = esc(str(vis_img["base64"]))
+        cap_at = esc(str(vis_img.get("captured_at") or "").replace("T", " ")[:16])
+        cap_note = f"可见光创面存档{f'（{cap_at}）' if cap_at else ''} · 不参与 ΔT 计算"
+        img_cards.append(
+            f"<figure class='img-card'><img src='data:{mime};base64,{b64}' alt='可见光创面照片'/>"
+            f"<figcaption>{cap_note}</figcaption></figure>"
+        )
+    img_block = f"<h2>影像快照</h2><div class='img-grid'>{''.join(img_cards)}</div>" if img_cards else ""
+
+    sup_rows = []
+    for item in supplements or []:
+        if not isinstance(item, dict) or not item.get("text"):
+            continue
+        at_str = esc(str(item.get("at") or "").replace("T", " ")[:16])
+        src_str = "循证对话提取" if item.get("source") == "chat" else "表单记录"
+        fields_str = "、".join(DETAIL_FIELDS[k] for k in (item.get("fields") or []) if k in DETAIL_FIELDS)
+        meta = f"{at_str} · {src_str}" + (f" · 字段：{fields_str}" if fields_str else "")
+        sup_rows.append(f"<li><b>{esc(str(item['text']))}</b><br><small>{esc(meta)}</small></li>")
+    sup_section = f"<h2>临床补充记录时间线</h2><ul>{''.join(sup_rows)}</ul>" if sup_rows else ""
+
+    level = str(rule.get("level") or "suspicious")
+    badge_cls = f"badge badge-{esc(level)}"
     reasons = "".join(
         f"<li>{esc(x['text'])} <small>{esc(','.join(x.get('evidence_ids', [])))}</small></li>"
         for x in analysis.get("interpretation") or []
@@ -606,17 +645,36 @@ def _render_report_html(patient_ref: str, display_name: str, m: dict, analysis: 
     return (
         f"<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
         f"<title>创口筛查报告 {esc(report_id)}</title>"
-        "<style>body{font-family:'Microsoft YaHei',sans-serif;background:#f3f6f8;color:#18313b;margin:0;padding:32px}"
-        "main{max-width:860px;margin:auto;background:#fff;padding:32px;border-radius:16px;box-shadow:0 6px 24px rgba(15,23,42,.08)}"
-        "h1{font-size:24px;margin-top:0}h2{font-size:16px;margin-top:24px;border-left:4px solid #0f766e;padding-left:10px}"
-        ".badge{padding:12px 16px;background:#fff7ed;border-left:4px solid #ea580c;border-radius:8px}"
-        "table{width:100%;border-collapse:collapse}th,td{padding:8px;border:1px solid #dce5e8;text-align:left}"
-        "th{width:42%;background:#f5f8f9}li{margin:8px 0;line-height:1.6}small{color:#64748b}"
-        ".note{background:#f0fdfa;padding:14px;border-radius:8px;font-size:13px;margin-top:20px}</style></head><body><main>"
-        f"<h1>创口温度异常辅助筛查报告</h1>"
-        f"<p>报告 {esc(report_id)} · 档案 {esc(display_name)} ({esc(patient_ref)}) · 状态：草稿</p>"
-        f"<div class='badge'><b>{esc(rule['label'])}</b><br>ΔT {rule['delta_t_c']:+.2f}°C · 规则 {esc(rule['threshold_version'])}</div>"
-        f"{img_block}{detail_section}"
+        "<style>"
+        "body{font-family:'Microsoft YaHei',sans-serif;background:#f3f6f8;color:#18313b;margin:0;padding:28px}"
+        "main{max-width:860px;margin:auto;background:#fff;padding:30px 32px;border-radius:16px;box-shadow:0 6px 24px rgba(15,23,42,.08)}"
+        ".top-bar{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap}"
+        "h1{font-size:23px;margin:0 0 6px}"
+        ".meta-line{margin:0 0 16px;color:#475569;font-size:13px}"
+        ".print-btn{background:#0f766e;color:#fff;border:none;border-radius:8px;padding:8px 16px;font-size:13px;font-weight:600;cursor:pointer}"
+        ".print-btn:hover{background:#115e59}"
+        "h2{font-size:15px;margin:22px 0 10px;border-left:4px solid #0f766e;padding-left:10px;break-after:avoid}"
+        ".badge{padding:12px 16px;border-radius:8px;border-left:4px solid #ea580c;background:#fff7ed;break-inside:avoid}"
+        ".badge-normal{border-left-color:#16a34a;background:#f0fdf4}"
+        ".badge-suspicious{border-left-color:#d97706;background:#fffbeb}"
+        ".badge-high{border-left-color:#dc2626;background:#fef2f2}"
+        ".badge-cold{border-left-color:#0284c7;background:#f0f9ff}"
+        ".img-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;break-inside:avoid}"
+        ".img-card{margin:0;padding:10px;border:1px solid #dce5e8;border-radius:10px;background:#f8fafc;text-align:center}"
+        ".img-card img{max-width:100%;max-height:280px;border-radius:6px;object-fit:contain}"
+        ".img-card figcaption{margin-top:6px;font-size:12px;color:#475569}"
+        "table{width:100%;border-collapse:collapse;break-inside:avoid}th,td{padding:7px 10px;border:1px solid #dce5e8;text-align:left;font-size:13px}"
+        "th{width:40%;background:#f5f8f9}ul{margin:6px 0 0;padding-left:20px}li{margin:6px 0;line-height:1.55;font-size:13.5px}small{color:#64748b}"
+        ".note{background:#f0fdfa;border:1px solid #ccfbf1;padding:12px 14px;border-radius:8px;font-size:12.5px;margin-top:20px;break-inside:avoid}"
+        "@page{size:A4;margin:14mm}"
+        "@media print{body{background:#fff;padding:0}main{box-shadow:none;padding:0;border-radius:0;max-width:none}.no-print{display:none!important}a{color:#18313b;text-decoration:none}}"
+        "</style></head><body><main>"
+        "<div class='top-bar'><div>"
+        "<h1>创口温度异常辅助筛查报告</h1>"
+        f"<p class='meta-line'>报告 {esc(report_id)} · 档案 {esc(display_name)} ({esc(patient_ref)}) · 采集时间 {esc(str(m.get('captured_at') or '—'))} · 状态：草稿</p>"
+        "</div><button type='button' class='print-btn no-print' onclick='window.print()'>打印 / 另存为 PDF</button></div>"
+        f"<div class='{badge_cls}'><b>{esc(rule['label'])}</b><br>ΔT {rule['delta_t_c']:+.2f}°C · 规则 {esc(rule['threshold_version'])}</div>"
+        f"{img_block}{detail_section}{sup_section}"
         f"<h2>测量指标</h2><table>{metric_rows}</table>"
         f"<h2>判定解释</h2><ul>{reasons}</ul>"
         f"<h2>建议</h2><ul>{recommendations}</ul>"
@@ -626,41 +684,101 @@ def _render_report_html(patient_ref: str, display_name: str, m: dict, analysis: 
     )
 
 
-def report_create_draft(patient_ref: str, display_name: str, m: dict, analysis: dict, details: Optional[dict] = None) -> dict:
-    ref = str(patient_ref or "").strip()
-    if not ref or not isinstance(m, dict) or not isinstance(analysis, dict):
-        return _fail("invalid_report_input", "需含 patient_ref、measurement、analysis")
-    if not analysis.get("ok") or analysis.get("quality_gate") != "passed":
-        return _fail("analysis_not_validated", "未通过校验的分析不能生成报告")
+def _write_text_atomic(path: Path, content: str) -> bytes:
+    """原子写入文件，避免写入中断残留半截 HTML。"""
+    data = content.encode("utf-8")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return data
+
+
+def _insert_report_row(
+    db: sqlite3.Connection,
+    patient_ref: str,
+    display_name: str,
+    m: dict,
+    analysis: dict,
+    details: Optional[dict] = None,
+    supplements: Optional[list[dict]] = None,
+) -> tuple[dict, Path]:
     reports_dir = get_reports_dir()
     reports_dir.mkdir(parents=True, exist_ok=True)
     report_id = "RPT-" + dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     path = reports_dir / f"{report_id}.html"
-    content = _render_report_html(ref, display_name or ref, m, analysis, details or {}, report_id)
-    path.write_text(content, encoding="utf-8")
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    content = _render_report_html(
+        patient_ref,
+        display_name or patient_ref,
+        m,
+        analysis,
+        details or {},
+        report_id,
+        supplements=supplements or [],
+    )
+    raw_bytes = _write_text_atomic(path, content)
+    digest = hashlib.sha256(raw_bytes).hexdigest()
     versions = {
         "rules": analysis["rule_result"]["threshold_version"],
         "knowledge": "project-evidence-2026-11-22",
         "model": "local-template-v1",
     }
-    with connect() as db:
-        db.execute(
-            "INSERT INTO reports VALUES(?,?,?,?,?,?,?,?,?)",
-            (
-                report_id,
-                ref,
-                m["measurement_id"],
-                "draft",
-                str(path),
-                digest,
-                json.dumps(versions, ensure_ascii=False),
-                now_iso(),
-                None,
-            ),
-        )
-        _audit(db, "report.create_draft", report_id, detail={"patient_ref": ref, "sha256": digest})
-    return _ok("report.create_draft", report_id=report_id, status="draft", path=str(path), sha256=digest)
+    db.execute(
+        "INSERT INTO reports VALUES(?,?,?,?,?,?,?,?,?)",
+        (
+            report_id,
+            patient_ref,
+            m["measurement_id"],
+            "draft",
+            str(path),
+            digest,
+            json.dumps(versions, ensure_ascii=False),
+            now_iso(),
+            None,
+        ),
+    )
+    _audit(db, "report.create_draft", report_id, detail={"patient_ref": patient_ref, "sha256": digest})
+    return (
+        _ok("report.create_draft", report_id=report_id, status="draft", path=str(path), sha256=digest),
+        path,
+    )
+
+
+def report_create_draft(
+    patient_ref: str,
+    display_name: str,
+    m: dict,
+    analysis: dict,
+    details: Optional[dict] = None,
+    supplements: Optional[list[dict]] = None,
+) -> dict:
+    ref = str(patient_ref or "").strip()
+    if not ref or not isinstance(m, dict) or not isinstance(analysis, dict):
+        return _fail("invalid_report_input", "需含 patient_ref、measurement、analysis")
+    if not analysis.get("ok") or analysis.get("quality_gate") != "passed":
+        return _fail("analysis_not_validated", "未通过校验的分析不能生成报告")
+    written_path: Optional[Path] = None
+    try:
+        with connect() as db:
+            res, written_path = _insert_report_row(
+                db, ref, display_name or ref, m, analysis, details=details, supplements=supplements
+            )
+        return res
+    except Exception:
+        if written_path is not None:
+            try:
+                if written_path.exists():
+                    written_path.unlink()
+            except OSError:
+                pass
+        raise
 
 
 def report_list(patient_ref: str = "") -> dict:
@@ -710,6 +828,8 @@ def _draft_row(row, full: bool = False) -> dict:
         "detail_count": len(details),
         "supplement_count": len(supplements),
         "chat_count": len(json.loads(row["chat_json"])),
+        "has_frame_image": bool((measurement.get("frame_image") or {}).get("base64")),
+        "has_visible_image": bool((measurement.get("visible_image") or {}).get("base64")),
     }
     if full:
         # 完整详情避免把大块 base64 重复传到列表里，详情接口返回完整对象
@@ -865,60 +985,208 @@ def _next_patient_number(db: sqlite3.Connection) -> tuple[str, str]:
     return f"PT-{n:04d}", f"患者{n:02d}"
 
 
-def draft_archive(draft_id: str) -> dict:
+MAX_VISIBLE_PHOTO_BYTES = 400 * 1024
+
+
+def _compress_visible_photo(raw_bytes: bytes) -> tuple[bytes, int, int]:
+    """校验并压缩可见光创面照片为 JPEG（最大边 960px，体积 ≤ 400 KB）。"""
+    import cv2
+    import numpy as np
+
+    if not raw_bytes:
+        raise ValueError("照片内容为空")
+    arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is None or img.size == 0:
+        raise ValueError("无法解析图片，请上传有效的 JPEG/PNG/WebP 照片")
+    h, w = img.shape[:2]
+    max_side = 960
+    if max(h, w) > max_side:
+        scale = max_side / float(max(h, w))
+        img = cv2.resize(img, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        h, w = img.shape[:2]
+    for quality in (84, 72, 60, 48):
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        if ok and len(buf) <= MAX_VISIBLE_PHOTO_BYTES:
+            return buf.tobytes(), w, h
+    scale = 0.65
+    img = cv2.resize(img, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 55])
+    if not ok:
+        raise ValueError("照片编码失败")
+    return buf.tobytes(), int(img.shape[1]), int(img.shape[0])
+
+
+def draft_delete(draft_id: str) -> dict:
+    """删除未归档草稿；已归档草稿已锁定，禁止删除。"""
     did = str(draft_id or "").strip()
+    if not did:
+        return _fail("draft_not_found", "缺少 draft_id")
     with connect() as db:
-        row = db.execute("SELECT * FROM drafts WHERE draft_id=?", (did,)).fetchone()
+        row = db.execute("SELECT draft_id, title, status, measurement_id FROM drafts WHERE draft_id=?", (did,)).fetchone()
         if not row:
             return _fail("draft_not_found", "草稿不存在", did)
         if row["status"] != "draft":
-            return _fail("draft_locked", "该草稿已归档，不能重复写入")
-        analysis = json.loads(row["analysis_json"])
-        if not analysis.get("ok") or analysis.get("quality_gate") != "passed":
-            return _fail(
-                "analysis_not_validated",
-                "质量门禁未通过的草稿不能存入患者档案；请获取真实温度矩阵并重采",
-                (analysis.get("error") or {}).get("message", ""),
-            )
-        m = dict(json.loads(row["measurement_json"]))
-        details = json.loads(row["details_json"])
-        mid = m["measurement_id"]
-        if db.execute("SELECT 1 FROM measurements WHERE measurement_id=?", (mid,)).fetchone():
-            return _fail("measurement_exists", "该测量已写入其他档案；记录只追加，不覆盖", mid)
-        ref, display = _next_patient_number(db)
+            return _fail("draft_locked", "已归档草稿已锁定，不能删除")
+        db.execute("DELETE FROM drafts WHERE draft_id=?", (did,))
+        _audit(
+            db,
+            "draft.delete",
+            did,
+            detail={"title": row["title"], "measurement_id": row["measurement_id"]},
+        )
+    return _ok("draft.delete", draft_id=did)
 
-    m["patient_ref"] = ref
-    patient = archive_create_patient(ref, display)
-    if not patient.get("ok"):
-        return patient
-    added = archive_add_measurement(ref, m, analysis)
-    if not added.get("ok"):
-        with connect() as db:
-            _audit(db, "draft.archive", did, result="failed", detail={"stage": "add_measurement", "error": added.get("error")})
-        return added
-    report = report_create_draft(ref, display, m, analysis, details=details)
+
+def draft_attach_photo(draft_id: str, image_bytes: bytes, source: str = "upload") -> dict:
+    """为未归档草稿附加可见光创面存档照片（仅存本地与报告，不参与 ΔT 计算且不外发模型）。"""
+    did = str(draft_id or "").strip()
+    if not did:
+        return _fail("draft_not_found", "缺少 draft_id")
+    try:
+        jpeg_bytes, width, height = _compress_visible_photo(image_bytes)
+    except ValueError as exc:
+        return _fail("invalid_photo", str(exc))
+    if len(jpeg_bytes) > MAX_VISIBLE_PHOTO_BYTES:
+        return _fail("photo_too_large", "照片压缩后仍超过 400 KB 限制")
+
     with connect() as db:
+        row = db.execute("SELECT status, measurement_json FROM drafts WHERE draft_id=?", (did,)).fetchone()
+        if not row:
+            return _fail("draft_not_found", "草稿不存在", did)
+        if row["status"] != "draft":
+            return _fail("draft_locked", "已归档草稿已锁定，不能修改可见光照片")
+        measurement = json.loads(row["measurement_json"])
+        measurement["visible_image"] = {
+            "mime": "image/jpeg",
+            "base64": base64.b64encode(jpeg_bytes).decode("ascii"),
+            "width": width,
+            "height": height,
+            "source": str(source or "upload")[:24],
+            "captured_at": now_iso(),
+        }
         db.execute(
-            "UPDATE drafts SET status='archived',patient_ref=?,updated_at=? WHERE draft_id=?",
-            (ref, now_iso(), did),
+            "UPDATE drafts SET measurement_json=?,updated_at=? WHERE draft_id=?",
+            (json.dumps(measurement, ensure_ascii=False), now_iso(), did),
         )
         _audit(
             db,
-            "draft.archive",
+            "draft.attach_photo",
             did,
-            detail={
-                "patient_ref": ref,
-                "display_name": display,
-                "measurement_id": mid,
-                "report_id": report.get("report_id"),
-                "report_ok": bool(report.get("ok")),
-            },
+            detail={"source": str(source or "upload")[:24], "width": width, "height": height, "bytes": len(jpeg_bytes)},
         )
+    return _ok("draft.attach_photo", draft=draft_get(did)["draft"])
+
+
+def draft_archive(draft_id: str, patient_ref: Optional[str] = None) -> dict:
+    """单事务原子归档：校验草稿 → 新建或校验已有患者 → 追加测量 → 原子写出 HTML 报告 → 锁定草稿。"""
+    did = str(draft_id or "").strip()
+    target_ref = str(patient_ref or "").strip()
+    written_report: Optional[Path] = None
+    try:
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM drafts WHERE draft_id=?", (did,)).fetchone()
+            if not row:
+                return _fail("draft_not_found", "草稿不存在", did)
+            if row["status"] != "draft":
+                return _fail("draft_locked", "该草稿已归档，不能重复写入")
+            analysis = json.loads(row["analysis_json"])
+            if not analysis.get("ok") or analysis.get("quality_gate") != "passed":
+                return _fail(
+                    "analysis_not_validated",
+                    "质量门禁未通过的草稿不能存入患者档案；请获取真实温度矩阵并重采",
+                    (analysis.get("error") or {}).get("message", ""),
+                )
+            m = dict(json.loads(row["measurement_json"]))
+            details = json.loads(row["details_json"])
+            supplements = json.loads(row["supplements_json"])
+            mid = m["measurement_id"]
+            if db.execute("SELECT 1 FROM measurements WHERE measurement_id=?", (mid,)).fetchone():
+                return _fail("measurement_exists", "该测量已写入其他档案；记录只追加，不覆盖", mid)
+
+            if target_ref:
+                p_row = db.execute(
+                    "SELECT patient_ref, display_name FROM patients WHERE patient_ref=?",
+                    (target_ref,),
+                ).fetchone()
+                if not p_row:
+                    return _fail("patient_not_found", f"指定的患者档案不存在：{target_ref}", target_ref)
+                ref = p_row["patient_ref"]
+                display = p_row["display_name"] or ref
+                created_patient = False
+            else:
+                ref, display = _next_patient_number(db)
+                db.execute(
+                    "INSERT INTO patients(patient_ref,display_name,created_at) VALUES(?,?,?)",
+                    (ref, display, now_iso()),
+                )
+                _audit(db, "archive.create_patient", ref, detail={"already_existed": False, "source": "draft.archive"})
+                created_patient = True
+
+            m["patient_ref"] = ref
+            encounter_id = m.get("encounter_id") or f"ENC-{mid}"
+            captured_at = m.get("captured_at") or now_iso()
+            db.execute(
+                "INSERT OR IGNORE INTO encounters VALUES(?,?,?,?,?)",
+                (
+                    encounter_id,
+                    ref,
+                    captured_at,
+                    json.dumps(m.get("device") or {}, ensure_ascii=False),
+                    json.dumps(m.get("quality") or {}, ensure_ascii=False),
+                ),
+            )
+            db.execute(
+                "INSERT INTO measurements VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    mid,
+                    encounter_id,
+                    ref,
+                    captured_at,
+                    json.dumps(m.get("metrics") or {}, ensure_ascii=False),
+                    json.dumps(analysis.get("rule_result") or {}, ensure_ascii=False),
+                    json.dumps(analysis, ensure_ascii=False),
+                    now_iso(),
+                ),
+            )
+            _audit(db, "archive.add_measurement", mid, detail={"patient_ref": ref})
+
+            report, written_report = _insert_report_row(
+                db, ref, display, m, analysis, details=details, supplements=supplements
+            )
+            db.execute(
+                "UPDATE drafts SET status='archived',patient_ref=?,updated_at=? WHERE draft_id=?",
+                (ref, now_iso(), did),
+            )
+            _audit(
+                db,
+                "draft.archive",
+                did,
+                detail={
+                    "patient_ref": ref,
+                    "display_name": display,
+                    "created_patient": created_patient,
+                    "measurement_id": mid,
+                    "report_id": report.get("report_id"),
+                    "report_ok": bool(report.get("ok")),
+                },
+            )
+    except Exception:
+        if written_report is not None:
+            try:
+                if written_report.exists():
+                    written_report.unlink()
+            except OSError:
+                pass
+        raise
+
     return _ok(
         "draft.archive",
         draft=draft_get(did)["draft"],
         patient_ref=ref,
         display_name=display,
+        created_patient=created_patient,
         measurement_id=mid,
         report_id=report.get("report_id"),
         report_status=report.get("status"),

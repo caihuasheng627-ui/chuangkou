@@ -76,10 +76,29 @@ class EncodingAndCaptureTests(unittest.TestCase):
         self.assertIsNotNone(decoded)
         assert decoded is not None
         self.assertLess(abs(float(np.mean(decoded - t))), 0.05)
+        self.assertEqual(eng.raw_decode_mode, "raw/64-273.15")
+
+    def test_yuyv_raw_frame_decode_and_u2netp_ready(self) -> None:
+        from app.foreground import available_models
+
+        eng = Engine()
+        t = synthetic_frame(0.0)
+        raw_k100 = np.clip(np.rint((t + 273.15) * 100.0), 0, 65535).astype("<u2")
+        decoded = eng._decode_yuyv_frame_bytes(raw_k100.tobytes(), width=160, height=120)
+        self.assertIsNotNone(decoded)
+        assert decoded is not None
+        self.assertLess(abs(float(np.mean(decoded - t))), 0.05)
+
+        models = {m["id"]: m for m in available_models()}
+        self.assertTrue(models["u2netp"]["ready"], "app/weights/u2netp.onnx 应就绪")
 
 
 class ClinicWorkflowTests(unittest.TestCase):
     def test_draft_gate_archive_and_http_routes(self) -> None:
+        import base64
+        import cv2
+        import urllib.error
+
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             env_patch = {
@@ -94,21 +113,44 @@ class ClinicWorkflowTests(unittest.TestCase):
                 th.start()
                 base = f"http://127.0.0.1:{port}"
                 try:
-                    def get_json(path: str):
-                        with urllib.request.urlopen(base + path, timeout=5) as r:
+                    def get_json(path: str, headers: dict | None = None):
+                        req = urllib.request.Request(base + path, headers=headers or {}, method="GET")
+                        with urllib.request.urlopen(req, timeout=5) as r:
                             return r.status, json.loads(r.read().decode("utf-8"))
 
-                    def post_json(path: str, payload: dict):
+                    def post_json(path: str, payload: dict, headers: dict | None = None):
+                        hdrs = {"Content-Type": "application/json"}
+                        if headers:
+                            hdrs.update(headers)
                         req = urllib.request.Request(
                             base + path,
                             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                            headers={"Content-Type": "application/json"},
+                            headers=hdrs,
                             method="POST",
                         )
                         with urllib.request.urlopen(req, timeout=5) as r:
                             return r.status, json.loads(r.read().decode("utf-8"))
 
-                    # 1. 伪彩帧（无温度矩阵）可存草稿，但质量门禁阻断归档
+                    # 0. 安全边界：跨站 Origin/Referer 返回 403，同源放行；静态 JS 模块防路径穿越
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_origin:
+                        post_json("/api/clinic/draft/delete", {"draft_id": "DRF-X"}, headers={"Origin": "https://evil.example"})
+                    self.assertEqual(ctx_origin.exception.code, 403)
+
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_ref:
+                        get_json("/api/clinic/summary", headers={"Referer": "https://evil.example/page"})
+                    self.assertEqual(ctx_ref.exception.code, 403)
+
+                    st_ok, _ = get_json("/api/clinic/summary", headers={"Origin": f"http://127.0.0.1:{port}"})
+                    self.assertEqual(st_ok, 200)
+
+                    with urllib.request.urlopen(f"{base}/static/js/main.js", timeout=5) as r:
+                        self.assertEqual(r.status, 200)
+                        self.assertIn("renderState", r.read().decode("utf-8"))
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_trav:
+                        urllib.request.urlopen(f"{base}/static/js/../../server.py", timeout=5)
+                    self.assertEqual(ctx_trav.exception.code, 404)
+
+                    # 1. 伪彩帧（无温度矩阵）可存草稿，门禁阻断归档，但允许删除未归档草稿
                     pseudo = np.full((320, 240, 3), (120, 40, 140), dtype=np.uint8)
                     fresh._publish(pseudo, None, "pseudo")
                     _, d_pseudo = post_json("/api/clinic/draft/create", {"title": "伪彩定位草稿"})
@@ -118,7 +160,13 @@ class ClinicWorkflowTests(unittest.TestCase):
                     self.assertFalse(arch_blocked["ok"])
                     self.assertEqual(arch_blocked["error"]["code"], "analysis_not_validated")
 
-                    # 2. 真实温度矩阵（≥5 帧稳定）通过质量门禁并成功归档为 患者01 / PT-0001 + HTML 报告
+                    _, deleted = post_json("/api/clinic/draft/delete", {"draft_id": d_pseudo["draft"]["draft_id"]})
+                    self.assertTrue(deleted["ok"])
+                    _, got_deleted = get_json(f"/api/clinic/draft?draft_id={d_pseudo['draft']['draft_id']}")
+                    self.assertFalse(got_deleted["ok"])
+                    self.assertEqual(got_deleted["error"]["code"], "draft_not_found")
+
+                    # 2. 真实温度矩阵（≥5 帧稳定）通过质量门禁 + 附加可见光照片 + 归档为 患者01 / PT-0001
                     for k in range(6):
                         t_frame = synthetic_frame(k * 0.05, "strong")
                         fresh._publish(_colorize(t_frame), t_frame, "temp")
@@ -129,7 +177,24 @@ class ClinicWorkflowTests(unittest.TestCase):
                     self.assertEqual(draft["quality_gate"], "passed")
                     self.assertEqual(draft["rule_result"]["level"], "high")
 
-                    # 3. 补充临床详情（身份字段自动丢弃，空白清除）
+                    # 验证 WAL 模式已开启
+                    with clinic_mod.connect() as db:
+                        mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+                        self.assertEqual(str(mode).lower(), "wal")
+
+                    # 附加可见光创面照片
+                    vis_img = np.full((120, 160, 3), (90, 130, 180), dtype=np.uint8)
+                    ok_enc, vis_buf = cv2.imencode(".jpg", vis_img)
+                    self.assertTrue(ok_enc)
+                    vis_b64 = "data:image/jpeg;base64," + base64.b64encode(vis_buf.tobytes()).decode("ascii")
+                    _, photo_res = post_json(
+                        "/api/clinic/draft/photo",
+                        {"draft_id": draft["draft_id"], "image_base64": vis_b64},
+                    )
+                    self.assertTrue(photo_res["ok"])
+                    self.assertTrue(photo_res["draft"]["has_visible_image"])
+
+                    # 3. 补充临床详情（身份字段自动丢弃，空白清除）并记录补充时间线
                     _, upd = post_json(
                         "/api/clinic/draft/update",
                         {
@@ -140,16 +205,18 @@ class ClinicWorkflowTests(unittest.TestCase):
                                 "symptoms": "轻微红肿",
                                 "patient_name": "张三",
                             },
+                            "supplements": [{"text": "换药时见边缘轻度红肿", "source": "chat", "fields": ["symptoms"]}],
                         },
                     )
                     self.assertTrue(upd["ok"])
                     self.assertEqual(upd["draft"]["details"], {"site": "右手背", "duration": "4天", "symptoms": "轻微红肿"})
 
-                    # 4. 归档并读取生成的 HTML 报告
+                    # 4. 首次归档新建 PT-0001 并读取含打印样式、可见光照片与时间线的 HTML 报告
                     _, arch = post_json("/api/clinic/draft/archive", {"draft_id": draft["draft_id"]})
                     self.assertTrue(arch["ok"])
                     self.assertEqual(arch["patient_ref"], "PT-0001")
                     self.assertEqual(arch["display_name"], "患者01")
+                    self.assertTrue(arch["created_patient"])
                     report_id = arch["report_id"]
                     self.assertTrue(report_id.startswith("RPT-"))
 
@@ -158,17 +225,43 @@ class ClinicWorkflowTests(unittest.TestCase):
                     self.assertIn("创口温度异常辅助筛查报告", html_text)
                     self.assertIn("患者01", html_text)
                     self.assertIn("右手背", html_text)
+                    self.assertIn("可见光创面存档", html_text)
+                    self.assertIn("换药时见边缘轻度红肿", html_text)
+                    self.assertIn("@media print", html_text)
 
-                    # 5. 归档后锁定不可修改/重复归档
+                    # 5. 归档后锁定：不可重复归档，不可删除
                     _, locked = post_json("/api/clinic/draft/archive", {"draft_id": draft["draft_id"]})
                     self.assertFalse(locked["ok"])
                     self.assertEqual(locked["error"]["code"], "draft_locked")
+                    _, del_locked = post_json("/api/clinic/draft/delete", {"draft_id": draft["draft_id"]})
+                    self.assertFalse(del_locked["ok"])
+                    self.assertEqual(del_locked["error"]["code"], "draft_locked")
 
-                    # 6. 汇总接口返回草稿、患者、报告与 4 条循证证据
+                    # 6. 第二次复测草稿追加归档至已有患者 PT-0001（纵向随访闭环）
+                    for k in range(6):
+                        t_frame = synthetic_frame(k * 0.05, "mild")
+                        fresh._publish(_colorize(t_frame), t_frame, "temp")
+                    _, d_followup = post_json("/api/clinic/draft/create", {"title": "右手背次日复测"})
+                    self.assertTrue(d_followup["ok"])
+                    _, arch2 = post_json(
+                        "/api/clinic/draft/archive",
+                        {"draft_id": d_followup["draft"]["draft_id"], "patient_ref": "PT-0001"},
+                    )
+                    self.assertTrue(arch2["ok"])
+                    self.assertEqual(arch2["patient_ref"], "PT-0001")
+                    self.assertFalse(arch2["created_patient"])
+
+                    _, hist = get_json("/api/clinic/patient/history?patient_ref=PT-0001")
+                    self.assertTrue(hist["ok"])
+                    self.assertEqual(hist["count"], 2)
+                    self.assertEqual(len(hist["reports"]), 2)
+
+                    # 7. 汇总接口返回 1 位患者（2 次测量）、2 份报告与 4 条循证证据
                     _, summary = get_json("/api/clinic/summary")
                     self.assertTrue(summary["ok"])
                     self.assertEqual(len(summary["patients"]), 1)
-                    self.assertEqual(len(summary["reports"]), 1)
+                    self.assertEqual(summary["patients"][0]["measurement_count"], 2)
+                    self.assertEqual(len(summary["reports"]), 2)
                     self.assertEqual(len(summary["evidence"]), 4)
                 finally:
                     fresh.stop()
