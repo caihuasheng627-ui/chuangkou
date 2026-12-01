@@ -104,6 +104,9 @@ let pollTimer = null;
 let paintTimer = null;
 let cachedLineKeys = "";
 let cachedLineDds = [];
+let lastSyncedSource = "";
+let sourceUserPending = false;
+let calibDirty = false;
 
 async function sendAction(url, body) {
   const ver = ++store.stateVersion;
@@ -216,8 +219,11 @@ async function loadDevices(notify = false) {
     const active = names.find((item) => item.value === state.source);
     const keep = names.find((item) => item.value === previous);
     const thermal = names.find((item) => /UVC|HIK|THERMAL/i.test(item.textContent));
-    if (active) sourceEl.value = active.value;
-    else if (keep) sourceEl.value = previous;
+    if (sourceUserPending && keep) sourceEl.value = previous;
+    else if (active) {
+      sourceEl.value = active.value;
+      lastSyncedSource = active.value;
+    } else if (keep) sourceEl.value = previous;
     else if (thermal) sourceEl.value = thermal.value;
     if (notify) {
       showToast(`已刷新来源列表（检测到 ${devices.length} 路摄像头）`);
@@ -411,11 +417,17 @@ function renderState(state) {
 
   autoBtn.classList.toggle("is-on", store.autoFollow);
   weightWrap.hidden = store.hasTemperature;
-  if (state.weight && weightEl && weightEl.value !== state.weight) {
+  if (state.weight && weightEl && document.activeElement !== weightEl && weightEl.value !== state.weight) {
     weightEl.value = state.weight;
   }
   if (state.source && [...sourceEl.options].some((item) => item.value === state.source)) {
-    sourceEl.value = state.source;
+    if (sourceUserPending && sourceEl.value === state.source) {
+      sourceUserPending = false;
+    }
+    if (!sourceUserPending && document.activeElement !== sourceEl && state.source !== lastSyncedSource) {
+      sourceEl.value = state.source;
+      lastSyncedSource = state.source;
+    }
   }
   if (document.activeElement !== distanceEl && state.distance_mm) {
     distanceEl.value = state.distance_mm;
@@ -424,10 +436,10 @@ function renderState(state) {
   if (document.activeElement !== emissivityEl && state.emissivity) {
     emissivityEl.value = Number(state.emissivity).toFixed(2);
   }
-  if (document.activeElement !== rawScaleEl && state.raw_scale !== undefined) {
+  if (!calibDirty && document.activeElement !== rawScaleEl && state.raw_scale !== undefined) {
     rawScaleEl.value = String(state.raw_scale);
   }
-  if (document.activeElement !== rawOffsetEl && state.raw_offset !== undefined) {
+  if (!calibDirty && document.activeElement !== rawOffsetEl && state.raw_offset !== undefined) {
     rawOffsetEl.value = String(state.raw_offset);
   }
 
@@ -720,17 +732,30 @@ emissivityEl.addEventListener("change", async (event) => {
 
 document.querySelector("#refresh").addEventListener("click", () => loadDevices(true));
 
-document.querySelector("#start").addEventListener("click", async () => {
+async function startSelectedSource() {
+  const chosen = sourceEl.value;
+  if (!chosen) return;
+  sourceUserPending = false;
+  lastSyncedSource = chosen;
   store.activeReplayPath = "";
   store.pinnedSpot = null;
   store.importedMeasurement = null;
   store.importedAnalysis = null;
   await sendAction("/api/distance", { mm: Number(distanceEl.value) });
   await sendAction("/api/emissivity", { value: Number(emissivityEl.value) });
-  const res = await sendAction("/api/start", { source: sourceEl.value });
-  if (res && res.ok) showToast(`已启动：${sourceEl.options[sourceEl.selectedIndex]?.textContent || sourceEl.value}`);
+  const res = await sendAction("/api/start", { source: chosen });
+  if (res && res.ok) showToast(`已切换并启动：${sourceEl.options[sourceEl.selectedIndex]?.textContent || chosen}`);
   else showToast(res?.error?.message || res?.error || "启动采集失败", true);
+}
+
+sourceEl.addEventListener("change", async () => {
+  sourceUserPending = true;
+  if (store.lastState?.running) {
+    await startSelectedSource();
+  }
 });
+
+document.querySelector("#start").addEventListener("click", startSelectedSource);
 
 document.querySelector("#stop").addEventListener("click", async () => {
   await sendAction("/api/stop", {});
@@ -848,10 +873,18 @@ calibToggleBtn.addEventListener("click", () => {
 
 for (const btn of document.querySelectorAll(".calib-preset-btn")) {
   btn.addEventListener("click", () => {
+    calibDirty = true;
     rawScaleEl.value = btn.dataset.scale || "0.01";
     rawOffsetEl.value = btn.dataset.offset || "0";
   });
 }
+
+rawScaleEl.addEventListener("input", () => {
+  calibDirty = true;
+});
+rawOffsetEl.addEventListener("input", () => {
+  calibDirty = true;
+});
 
 rawCalibApplyBtn.addEventListener("click", async () => {
   const scale = Number(rawScaleEl.value);
@@ -862,6 +895,7 @@ rawCalibApplyBtn.addEventListener("click", async () => {
   }
   const res = await sendAction("/api/raw_calib", { scale, offset });
   if (res && res.ok) {
+    calibDirty = false;
     showToast(`已保存 16-bit 标定系数（scale=${scale}, offset=${offset}）`);
   } else {
     showToast(res?.error?.message || res?.error || "标定保存失败", true);
